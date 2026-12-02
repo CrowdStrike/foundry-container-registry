@@ -61,6 +61,10 @@ export function ImageItem({ image }: ImageItemProps) {
   const end = page * perPage;
   const currentPageTags = reversedTags.slice(start, end);
 
+  // Regioned images are the legacy, region-specific repositories. They are listed
+  // alongside the current regionless tags, so each tag needs to be attributable.
+  const hasRegionedTags = image.tags.some((t) => t.regioned);
+
   return (
     <DataListItem isExpanded={isExpanded}>
       <DataListItemRow>
@@ -97,6 +101,16 @@ export function ImageItem({ image }: ImageItemProps) {
                     <code>{image.repository}</code>
                   </DescriptionListDescription>
                 </DescriptionListGroup>
+                {image.regionedRepository && (
+                  <DescriptionListGroup>
+                    <DescriptionListTerm>
+                      Regioned image path (legacy)
+                    </DescriptionListTerm>
+                    <DescriptionListDescription>
+                      <code>{image.regionedRepository}</code>
+                    </DescriptionListDescription>
+                  </DescriptionListGroup>
+                )}
               </DescriptionList>
             </DataListCell>,
           ]}
@@ -120,6 +134,7 @@ export function ImageItem({ image }: ImageItemProps) {
           <Thead>
             <Tr>
               <Th>Tag</Th>
+              {hasRegionedTags && <Th>Image path</Th>}
               <Th style={{ minWidth: "fit-content", maxWidth: "100ch" }}>
                 Architectures
               </Th>
@@ -128,10 +143,17 @@ export function ImageItem({ image }: ImageItemProps) {
           </Thead>
           <Tbody>
             {currentPageTags.map((t) => (
-              <Tr key={t.name}>
+              <Tr key={`${t.repository}:${t.name}`}>
                 <Td>
                   <code>{t.name}</code>
                 </Td>
+                {hasRegionedTags && (
+                  <Td>
+                    <Label color={t.regioned ? "grey" : "blue"} isCompact>
+                      {t.regioned ? "regioned" : "regionless"}
+                    </Label>
+                  </Td>
+                )}
                 <Td>
                   {t.arch.map((a) => (
                     <>

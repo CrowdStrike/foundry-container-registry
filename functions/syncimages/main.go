@@ -29,19 +29,58 @@ type ImageList struct {
 }
 
 type Image struct {
-	Name         string `json:"name"`
-	Description  string `json:"description"`
-	Registry     string `json:"registry"`
-	Repository   string `json:"repository"`
-	LatestTag    string `json:"latest"`
-	LatestDigest string `json:"digest"`
-	Tags         []Tag  `json:"tags"`
+	Name               string `json:"name"`
+	Description        string `json:"description"`
+	Registry           string `json:"registry"`
+	Repository         string `json:"repository"`
+	RegionedRepository string `json:"regionedRepository,omitempty"`
+	LatestTag          string `json:"latest"`
+	LatestDigest       string `json:"digest"`
+	Tags               []Tag  `json:"tags"`
 }
 
 type Tag struct {
-	Name   string   `json:"name"`
-	Digest string   `json:"digest"`
-	Arch   []string `json:"arch"`
+	Name       string   `json:"name"`
+	Digest     string   `json:"digest"`
+	Arch       []string `json:"arch"`
+	Repository string   `json:"repository"`
+	Regioned   bool     `json:"regioned"`
+}
+
+// sensorImage describes a logical container image in the CrowdStrike registry.
+// CrowdStrike images used to be published to a region-specific repository and are
+// now published to a single regionless repository, so an image can be backed by
+// both a regionless and a legacy regioned repository.
+type sensorImage struct {
+	// sensorType is the current sensor type used to build the image URI.
+	sensorType falcon.SensorType
+	// regionedSensorType is the legacy region-specific sensor type, when one exists.
+	regionedSensorType falcon.SensorType
+}
+
+// repoVariant is a single repository backing a logical container image.
+type repoVariant struct {
+	sensorType falcon.SensorType
+	repository string
+	regioned   bool
+}
+
+// variants returns the repositories backing the image, regionless repository first.
+func (si sensorImage) variants(cloud string) []repoVariant {
+	variants := []repoVariant{{
+		sensorType: si.sensorType,
+		repository: falcon.FalconContainerSensorImageURI(falcon.Cloud(cloud), si.sensorType),
+	}}
+
+	if si.regionedSensorType != "" {
+		variants = append(variants, repoVariant{
+			sensorType: si.regionedSensorType,
+			repository: falcon.FalconContainerSensorImageURI(falcon.Cloud(cloud), si.regionedSensorType),
+			regioned:   true,
+		})
+	}
+
+	return variants
 }
 
 func main() {
@@ -164,111 +203,23 @@ func getImages(client *client.CrowdStrikeAPISpecification, cloud string) (ImageL
 		err   error
 	}
 
-	sensorTypes := allSensorTypes()
-	resultChan := make(chan sensorResult, len(sensorTypes))
+	sensorImages := allSensorImages()
+	resultChan := make(chan sensorResult, len(sensorImages))
 	var wg sync.WaitGroup
 
-	for i, sensorType := range sensorTypes {
-		slog.Info("Processing sensor type", "type", sensorType)
+	for i, si := range sensorImages {
+		slog.Info("Processing sensor type", "type", si.sensorType)
 		wg.Add(1)
-		go func(sensorType falcon.SensorType, index int) {
+		go func(si sensorImage, index int) {
 			defer wg.Done()
-			imageInfo := Image{}
-			prefix := loginPrefix(sensorType)
-			user := falconapi.RegistryLogin(prefix, cid)
 
-			slog.Debug("Getting registry token", "sensor_type", sensorType, "login_prefix", prefix, "user", user)
-			pass, err := falconapi.RegistryToken(ctx, client, sensorType)
-			if err != nil {
-				resultChan <- sensorResult{
-					index: index,
-					err:   fmt.Errorf("error getting registry token for %v: %v", sensorType, err),
-				}
-			}
-
-			rc := registry.NewRegistryConfig(user, pass)
-
-			sensor := falcon.FalconContainerSensorImageURI(falcon.Cloud(cloud), sensorType)
-			slog.Debug("Constructed sensor URI", "sensor_type", sensorType, "uri", sensor)
-
-			imageInfo.Registry = strings.Split(sensor, "/")[0]
-			imageInfo.Repository = sensor
-
-			dockerConfigJson := rc.DockerConfigJson(imageInfo.Registry)
-			slog.Debug("Generated docker config", "registry", imageInfo.Registry, "config_length", len(dockerConfigJson))
-
-			name, description := sensorImageInfo(sensorType)
-			imageInfo.Name = name
-			imageInfo.Description = description
-
-			slog.Debug("Getting repository tags", "repository", sensor)
-			tags, err := rc.GetRepositoryTags(sensor)
-			if err != nil {
-				resultChan <- sensorResult{
-					index: index,
-					err:   fmt.Errorf("error listing repository tags for %v: %v", sensor, err),
-				}
-			}
-			slog.Debug("Retrieved tags", "repository", sensor, "tag_count", len(tags), "tags", tags)
-
-			switch sensorType {
-			case falcon.ImageSensor, falcon.FCSCli, falcon.Snapshot, falcon.SHRAController, falcon.SHRAExecutor:
-				slog.Debug("Sorting semver tags", "sensor_type", sensorType)
-				tags = semverSort(tags)
-
-				err := processTagsConcurrently(tags, &imageInfo, rc)
-				if err != nil {
-					resultChan <- sensorResult{
-						index: index,
-						err:   fmt.Errorf("error processing tags for %v: %v", sensorType, err),
-					}
-					return
-				}
-			case falcon.NodeSensor, falcon.SidecarSensor:
-				slog.Debug("Filtering EOS tags < 7.04", "sensor_type", sensorType)
-
-				// Remove tags that are end-of-life (EOL) for the specified sensor type
-				tags = removeEOLSensorTags(tags)
-
-				err := processTagsConcurrently(tags, &imageInfo, rc)
-				if err != nil {
-					resultChan <- sensorResult{
-						index: index,
-						err:   fmt.Errorf("error processing tags for %v: %v", sensorType, err),
-					}
-					return
-				}
-			default:
-				err := processTagsConcurrently(tags, &imageInfo, rc)
-				if err != nil {
-					resultChan <- sensorResult{
-						index: index,
-						err:   fmt.Errorf("error processing tags for %v: %v", sensorType, err),
-					}
-					return
-				}
-			}
-
-			if len(tags) > 0 {
-				imageInfo.LatestTag = tags[len(tags)-1]
-				slog.Debug("Getting latest tag digest", "repository", imageInfo.Repository, "tag", imageInfo.LatestTag)
-
-				digest, err := rc.GetImageDigest(imageInfo.Repository, imageInfo.LatestTag)
-				if err != nil {
-					resultChan <- sensorResult{
-						index: index,
-						err:   fmt.Errorf("error getting digest for %v: %v", sensorType, err),
-					}
-					return
-				}
-				imageInfo.LatestDigest = digest
-			}
-
+			imageInfo, err := buildImage(ctx, client, cloud, cid, si)
 			resultChan <- sensorResult{
 				image: imageInfo,
 				index: index,
+				err:   err,
 			}
-		}(sensorType, i)
+		}(si, i)
 	}
 
 	// Close result channel once all goroutines complete
@@ -278,7 +229,7 @@ func getImages(client *client.CrowdStrikeAPISpecification, cloud string) (ImageL
 	}()
 
 	// Collect and sort results
-	results := make([]sensorResult, 0, len(sensorTypes))
+	results := make([]sensorResult, 0, len(sensorImages))
 	for result := range resultChan {
 		if result.err != nil {
 			return ImageList{}, result.err
@@ -307,12 +258,130 @@ func getImages(client *client.CrowdStrikeAPISpecification, cloud string) (ImageL
 	return regInfo, nil
 }
 
+// buildImage retrieves the metadata and tags for a logical container image.
+// Tags are collected from every repository backing the image so that the legacy
+// regioned tags and the current regionless tags are returned together.
+func buildImage(ctx context.Context, client *client.CrowdStrikeAPISpecification, cloud string, cid string, si sensorImage) (Image, error) {
+	imageInfo := Image{}
+
+	variants := si.variants(cloud)
+	primaryVariant := variants[0]
+
+	prefix := loginPrefix(si.sensorType)
+	user := falconapi.RegistryLogin(prefix, cid)
+
+	slog.Debug("Getting registry token", "sensor_type", si.sensorType, "login_prefix", prefix, "user", user)
+	pass, err := falconapi.RegistryToken(ctx, client, si.sensorType)
+	if err != nil {
+		return Image{}, fmt.Errorf("error getting registry token for %v: %v", si.sensorType, err)
+	}
+
+	rc := registry.NewRegistryConfig(user, pass)
+
+	slog.Debug("Constructed sensor URI", "sensor_type", si.sensorType, "uri", primaryVariant.repository)
+
+	imageInfo.Registry = strings.Split(primaryVariant.repository, "/")[0]
+	imageInfo.Repository = primaryVariant.repository
+
+	name, description := sensorImageInfo(si.sensorType)
+	imageInfo.Name = name
+	imageInfo.Description = description
+
+	var allTags []Tag
+	for _, v := range variants {
+		variantTags, err := collectTags(rc, v)
+		if err != nil {
+			return Image{}, err
+		}
+		allTags = append(allTags, variantTags...)
+
+		if v.regioned && len(variantTags) > 0 {
+			imageInfo.RegionedRepository = v.repository
+		}
+	}
+
+	sortTags(allTags)
+	imageInfo.Tags = allTags
+
+	if len(allTags) > 0 {
+		latest := allTags[len(allTags)-1]
+		imageInfo.LatestTag = latest.Name
+		imageInfo.LatestDigest = latest.Digest
+		slog.Debug("Latest tag", "repository", imageInfo.Repository, "tag", imageInfo.LatestTag, "digest", imageInfo.LatestDigest)
+	}
+
+	return imageInfo, nil
+}
+
+// collectTags returns the tags of a single repository backing a logical image,
+// in ascending order.
+func collectTags(rc registry.Config, v repoVariant) ([]Tag, error) {
+	slog.Debug("Getting repository tags", "repository", v.repository)
+	tags, err := rc.GetRepositoryTags(v.repository)
+	if err != nil {
+		return nil, fmt.Errorf("error listing repository tags for %v: %v", v.repository, err)
+	}
+	slog.Debug("Retrieved tags", "repository", v.repository, "tag_count", len(tags), "tags", tags)
+
+	tags = filterTags(v.sensorType, tags)
+
+	processed, err := processTagsConcurrently(tags, v, rc)
+	if err != nil {
+		return nil, fmt.Errorf("error processing tags for %v: %v", v.sensorType, err)
+	}
+
+	return processed, nil
+}
+
+// filterTags applies the tag filtering and ordering rules for the given sensor type.
+func filterTags(sensorType falcon.SensorType, tags []string) []string {
+	switch sensorType {
+	case falcon.ImageSensor, falcon.RegionedImageSensor, falcon.FCSCli, falcon.SHRAController, falcon.SHRAExecutor:
+		slog.Debug("Sorting semver tags", "sensor_type", sensorType)
+		return semverSort(tags)
+	case falcon.NodeSensor, falcon.RegionedNodeSensor, falcon.SidecarSensor, falcon.RegionedSidecarSensor:
+		slog.Debug("Filtering EOS tags < 7.04", "sensor_type", sensorType)
+
+		// Remove tags that are end-of-life (EOL) for the specified sensor type
+		return removeEOLSensorTags(tags)
+	default:
+		return tags
+	}
+}
+
+// sortTags orders the regionless and regioned tags of an image by their leading
+// x.y.z version so both sets read as a single ascending history. The sort is stable,
+// preserving each repository's own ordering for tags that share a version.
+func sortTags(tags []Tag) {
+	sort.SliceStable(tags, func(i, j int) bool {
+		vi, erri := tagVersion(tags[i].Name)
+		vj, errj := tagVersion(tags[j].Name)
+
+		switch {
+		case erri != nil && errj != nil:
+			return false
+		case erri != nil:
+			// Sort unparseable tags to the front, ahead of any known version.
+			return true
+		case errj != nil:
+			return false
+		default:
+			return vi.LessThan(vj)
+		}
+	})
+}
+
+// tagVersion parses the leading x.y.z version of a tag, discarding any build
+// metadata that follows it (for example 7.26.0-18005-1.falcon-linux.Release.US-2).
+func tagVersion(tag string) (*semver.Version, error) {
+	return semver.NewVersion(strings.Split(tag, "-")[0])
+}
+
 // removeEOLSensorTags removes tags that are end-of-life (EOL) for the specified sensor type.
 func removeEOLSensorTags(tags []string) []string {
 	filteredTags := []string{}
 	for _, tag := range tags {
-		versionPart := strings.Split(tag, "-")[0]
-		if v, err := semver.NewVersion(versionPart); err == nil {
+		if v, err := tagVersion(tag); err == nil {
 			constraint, _ := semver.NewConstraint(">= 7.04.0")
 			if constraint.Check(v) {
 				filteredTags = append(filteredTags, tag)
@@ -324,7 +393,7 @@ func removeEOLSensorTags(tags []string) []string {
 }
 
 // processTagsConcurrently processes container image tags concurrently.
-func processTagsConcurrently(tags []string, imageInfo *Image, rc registry.Config) error {
+func processTagsConcurrently(tags []string, v repoVariant, rc registry.Config) ([]Tag, error) {
 	type result struct {
 		tag    string
 		digest string
@@ -352,9 +421,9 @@ func processTagsConcurrently(tags []string, imageInfo *Image, rc registry.Config
 				wg.Done()
 			}()
 
-			slog.Debug("Processing image tag", "repository", imageInfo.Repository, "tag", tag)
+			slog.Debug("Processing image tag", "repository", v.repository, "tag", tag)
 
-			digest, err := rc.GetImageDigest(imageInfo.Repository, tag)
+			digest, err := rc.GetImageDigest(v.repository, tag)
 			if err != nil {
 				resultChan <- result{
 					tag:   tag,
@@ -364,7 +433,7 @@ func processTagsConcurrently(tags []string, imageInfo *Image, rc registry.Config
 				return
 			}
 
-			archs := archInTag(tag, *imageInfo, rc)
+			archs := archInTag(v.repository, tag, rc)
 			slog.Debug("Image tag details", "tag", tag, "digest", digest, "architectures", archs)
 
 			resultChan <- result{
@@ -386,7 +455,7 @@ func processTagsConcurrently(tags []string, imageInfo *Image, rc registry.Config
 	results := make([]result, 0, len(tags))
 	for r := range resultChan {
 		if r.err != nil {
-			return fmt.Errorf("error getting digest: %w", r.err)
+			return nil, fmt.Errorf("error getting digest: %w", r.err)
 		}
 		results = append(results, r)
 	}
@@ -396,16 +465,20 @@ func processTagsConcurrently(tags []string, imageInfo *Image, rc registry.Config
 		return results[i].index < results[j].index
 	})
 
-	// Append sorted results to imageInfo.Tags
+	// Build the tag list, recording the repository each tag came from so regioned
+	// and regionless tags stay distinguishable once they are merged.
+	processed := make([]Tag, 0, len(results))
 	for _, r := range results {
-		imageInfo.Tags = append(imageInfo.Tags, Tag{
-			Name:   r.tag,
-			Digest: r.digest,
-			Arch:   r.archs,
+		processed = append(processed, Tag{
+			Name:       r.tag,
+			Digest:     r.digest,
+			Arch:       r.archs,
+			Repository: v.repository,
+			Regioned:   v.regioned,
 		})
 	}
 
-	return nil
+	return processed, nil
 }
 
 // sensorImageInfo returns the name and description for the specified sensor type.
@@ -426,9 +499,6 @@ func sensorImageInfo(sensorType falcon.SensorType) (string, string) {
 	case falcon.NodeSensor:
 		name = "Falcon Sensor for Linux (DaemonSet)"
 		description = "The Falcon Sensor for Linux container image, deployed as a DaemonSet, provides advanced threat protection and workload visibility across all your Kubernetes nodes. It delivers kernel-level security for both the Linux host operating system and its running containers, with real-time threat detection and prevention capabilities."
-	case falcon.Snapshot:
-		name = "Snapshot Scanner"
-		description = "The Snapshot scanner container image provides agentless protection of Linux AWS EC2 instances by detecting installed applications, OS-level and software composition analysis (SCA) vulnerabilities, malware, and vulnerable running containers."
 	case falcon.FCSCli:
 		name = "Falcon Cloud Security (FCS) CLI"
 		description = "The Falcon Cloud Security (FCS) CLI container image enables security assessment of Infrastructure as Code (IaC) before deployment, detecting misconfigurations and embedded secrets."
@@ -443,14 +513,14 @@ func sensorImageInfo(sensorType falcon.SensorType) (string, string) {
 }
 
 // archInTag returns the architecture from the tag.
-func archInTag(tag string, imageInfo Image, rc registry.Config) []string {
-	archs, err := rc.GetImageArchitecture(imageInfo.Repository, tag)
+func archInTag(repository string, tag string, rc registry.Config) []string {
+	archs, err := rc.GetImageArchitecture(repository, tag)
 	if err != nil {
-		slog.Warn("Failed to get architectures from manifest", "repository", imageInfo.Repository, "tag", tag, "error", err, "falling_back_to", []string{"unknown"})
+		slog.Warn("Failed to get architectures from manifest", "repository", repository, "tag", tag, "error", err, "falling_back_to", []string{"unknown"})
 		return []string{"unknown"}
 	}
 
-	slog.Debug("Got architectures from manifest", "repository", imageInfo.Repository, "tag", tag, "architectures", archs)
+	slog.Debug("Got architectures from manifest", "repository", repository, "tag", tag, "architectures", archs)
 	return archs
 }
 
@@ -486,25 +556,23 @@ func semverSort(tags []string) []string {
 	return result
 }
 
-// allSensorTypes returns all sensor types.
-func allSensorTypes() []falcon.SensorType {
-	return []falcon.SensorType{
-		falcon.NodeSensor,
-		falcon.SidecarSensor,
-		falcon.ImageSensor,
-		falcon.KacSensor,
-		falcon.Snapshot,
-		falcon.FCSCli,
-		falcon.SHRAController,
-		falcon.SHRAExecutor,
+// allSensorImages returns every logical container image, pairing the current
+// regionless sensor type with its legacy regioned counterpart where one exists.
+func allSensorImages() []sensorImage {
+	return []sensorImage{
+		{sensorType: falcon.NodeSensor, regionedSensorType: falcon.RegionedNodeSensor},
+		{sensorType: falcon.SidecarSensor, regionedSensorType: falcon.RegionedSidecarSensor},
+		{sensorType: falcon.ImageSensor, regionedSensorType: falcon.RegionedImageSensor},
+		{sensorType: falcon.KacSensor, regionedSensorType: falcon.RegionedKacSensor},
+		{sensorType: falcon.FCSCli},
+		{sensorType: falcon.SHRAController},
+		{sensorType: falcon.SHRAExecutor},
 	}
 }
 
 // loginPrefix returns the prefix for the registry login based on the sensor type.
 func loginPrefix(sensor falcon.SensorType) string {
 	switch sensor {
-	case falcon.Snapshot:
-		return "fs"
 	case falcon.FCSCli:
 		return "fh"
 	default:
