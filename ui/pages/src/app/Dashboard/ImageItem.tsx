@@ -9,12 +9,14 @@ import {
   DescriptionListDescription,
   DescriptionListGroup,
   DescriptionListTerm,
+  Icon,
   Label,
   Pagination,
   PaginationVariant,
+  Popover,
   Title,
 } from "@patternfly/react-core";
-import { CubeIcon } from "@patternfly/react-icons";
+import { CubeIcon, ExclamationTriangleIcon } from "@patternfly/react-icons";
 import { Table, Tbody, Td, Th, Thead, Tr } from "@patternfly/react-table";
 import React from "react";
 import Image from "../types/Image";
@@ -33,7 +35,7 @@ export function ImageItem({ image }: ImageItemProps) {
   // Pagination handlers
   const onSetPage = (
     _event: React.MouseEvent | React.KeyboardEvent | MouseEvent,
-    pageNumber: number
+    pageNumber: number,
   ) => {
     setPage(pageNumber);
   };
@@ -41,7 +43,7 @@ export function ImageItem({ image }: ImageItemProps) {
   const onPerPageSelect = (
     _event: React.MouseEvent | React.KeyboardEvent | MouseEvent,
     newPerPage: number,
-    newPage: number
+    newPage: number,
   ) => {
     setPerPage(newPerPage);
     setPage(newPage);
@@ -128,9 +130,31 @@ export function ImageItem({ image }: ImageItemProps) {
           </Thead>
           <Tbody>
             {currentPageTags.map((t) => (
-              <Tr key={t.name}>
+              <Tr key={`${t.repository}:${t.name}`}>
                 <Td>
-                  <code>{t.name}</code>
+                  <code>{t.name}</code>{" "}
+                  {t.regioned && (
+                    <Popover
+                      triggerAction="hover"
+                      aria-label="Legacy path"
+                      headerContent={<div>Legacy "regioned" image</div>}
+                      bodyContent={
+                        <div>
+                          <p>
+                            This older image requires a region-specific registry
+                            path:
+                          </p>
+                          <p>
+                            <code>{image.regionedRepository}</code>
+                          </p>
+                        </div>
+                      }
+                    >
+                      <Icon status="warning">
+                        <ExclamationTriangleIcon />
+                      </Icon>
+                    </Popover>
+                  )}
                 </Td>
                 <Td>
                   {t.arch.map((a) => (

@@ -12,9 +12,6 @@
 
 ### Testing UI pages in the console
 
-> [!NOTE]
-> Currently when working in **Development mode** you will be interacting with mock data instead of data coming from a collection.
-
 1. In the Falcon console, make sure you enable **Development mode** under developer tools:
     ![preview-mode](../assets/dev-mode.png)
 

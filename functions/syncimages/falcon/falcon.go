@@ -10,7 +10,6 @@ import (
 
 	"github.com/crowdstrike/gofalcon/falcon"
 	"github.com/crowdstrike/gofalcon/falcon/client"
-	"github.com/crowdstrike/gofalcon/falcon/client/cloud_snapshots"
 	"github.com/crowdstrike/gofalcon/falcon/client/cspg_iacapi"
 	"github.com/crowdstrike/gofalcon/falcon/client/custom_storage"
 	"github.com/crowdstrike/gofalcon/falcon/client/falcon_container"
@@ -41,32 +40,9 @@ func GetCID(ctx context.Context, client *client.CrowdStrikeAPISpecification) (st
 	return payload.Resources[0], nil
 }
 
-// getSnapshotToken returns a registry credential for the CrowdStrike Cloud Snapshots API.
-func getSnapshotToken(ctx context.Context, client *client.CrowdStrikeAPISpecification) (string, error) {
-	res, err := client.CloudSnapshots.GetCredentialsMixin0Mixin60(&cloud_snapshots.GetCredentialsMixin0Mixin60Params{
-		Context: ctx,
-	})
-	if err != nil {
-		return "", err
-	}
-	payload := res.GetPayload()
-	if err = falcon.AssertNoError(payload.Errors); err != nil {
-		return "", err
-	}
-
-	resourcesList := payload.Resources
-	if len(resourcesList) != 1 {
-		return "", fmt.Errorf("expected to receive exactly one token, but got %d", len(resourcesList))
-	}
-
-	valueString := *resourcesList[0].Token
-	if valueString == "" {
-		return "", fmt.Errorf("received empty token")
-	}
-	return valueString, nil
-}
-
-// getFCSCliToken returns a registry credential for the CrowdStrike FCS CLI API.
+// getFCSCliToken returns a registry credential for the CrowdStrike FCS CLI registry.
+// The SDK model defines Resources as a single struct, but the API returns an array, so we
+// decode the response manually.
 func getFCSCliToken(ctx context.Context, client *client.CrowdStrikeAPISpecification) (string, error) {
 	res, err := client.CspgIacapi.GetCredentialsMixin0(&cspg_iacapi.GetCredentialsMixin0Params{
 		Context: ctx,
@@ -74,13 +50,11 @@ func getFCSCliToken(ctx context.Context, client *client.CrowdStrikeAPISpecificat
 	if err != nil {
 		return "", err
 	}
-
 	payload := res.GetPayload()
 	if err = falcon.AssertNoError(payload.Errors); err != nil {
 		return "", err
 	}
-
-	if payload.Resources.Resources.Token == nil || *payload.Resources.Resources.Token == "" {
+	if payload.Resources == nil || payload.Resources.Resources == nil || payload.Resources.Resources.Token == nil || *payload.Resources.Resources.Token == "" {
 		return "", fmt.Errorf("expected to receive a token, but got none")
 	}
 	return *payload.Resources.Resources.Token, nil
@@ -112,11 +86,9 @@ func getDefaultToken(ctx context.Context, client *client.CrowdStrikeAPISpecifica
 	return valueString, nil
 }
 
-// RegistryToken gets the registry token from the CrowdStrike API using the FalconContainer API.
+// RegistryToken gets the registry token from the CrowdStrike API.
 func RegistryToken(ctx context.Context, client *client.CrowdStrikeAPISpecification, sensor falcon.SensorType) (string, error) {
 	switch sensor {
-	case falcon.Snapshot:
-		return getSnapshotToken(ctx, client)
 	case falcon.FCSCli:
 		return getFCSCliToken(ctx, client)
 	default:
@@ -131,7 +103,7 @@ func WriteToCollection(client *client.CrowdStrikeAPISpecification, images interf
 		return fmt.Errorf("error encoding image list: %v", err)
 	}
 
-	_, err := client.CustomStorage.Upload(&custom_storage.UploadParams{
+	_, err := client.CustomStorage.PutObject(&custom_storage.PutObjectParams{
 		CollectionName: "images",
 		ObjectKey:      "all",
 		Body:           io.NopCloser(&buf),
