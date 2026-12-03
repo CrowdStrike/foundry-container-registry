@@ -9,12 +9,14 @@ import {
   DescriptionListDescription,
   DescriptionListGroup,
   DescriptionListTerm,
+  Icon,
   Label,
   Pagination,
   PaginationVariant,
+  Popover,
   Title,
 } from "@patternfly/react-core";
-import { CubeIcon } from "@patternfly/react-icons";
+import { CubeIcon, ExclamationTriangleIcon } from "@patternfly/react-icons";
 import { Table, Tbody, Td, Th, Thead, Tr } from "@patternfly/react-table";
 import React from "react";
 import Image from "../types/Image";
@@ -33,7 +35,7 @@ export function ImageItem({ image }: ImageItemProps) {
   // Pagination handlers
   const onSetPage = (
     _event: React.MouseEvent | React.KeyboardEvent | MouseEvent,
-    pageNumber: number
+    pageNumber: number,
   ) => {
     setPage(pageNumber);
   };
@@ -41,7 +43,7 @@ export function ImageItem({ image }: ImageItemProps) {
   const onPerPageSelect = (
     _event: React.MouseEvent | React.KeyboardEvent | MouseEvent,
     newPerPage: number,
-    newPage: number
+    newPage: number,
   ) => {
     setPerPage(newPerPage);
     setPage(newPage);
@@ -60,10 +62,6 @@ export function ImageItem({ image }: ImageItemProps) {
   const start = (page - 1) * perPage;
   const end = page * perPage;
   const currentPageTags = reversedTags.slice(start, end);
-
-  // Regioned images are the legacy, region-specific repositories. They are listed
-  // alongside the current regionless tags, so each tag needs to be attributable.
-  const hasRegionedTags = image.tags.some((t) => t.regioned);
 
   return (
     <DataListItem isExpanded={isExpanded}>
@@ -101,16 +99,6 @@ export function ImageItem({ image }: ImageItemProps) {
                     <code>{image.repository}</code>
                   </DescriptionListDescription>
                 </DescriptionListGroup>
-                {image.regionedRepository && (
-                  <DescriptionListGroup>
-                    <DescriptionListTerm>
-                      Regioned image path (legacy)
-                    </DescriptionListTerm>
-                    <DescriptionListDescription>
-                      <code>{image.regionedRepository}</code>
-                    </DescriptionListDescription>
-                  </DescriptionListGroup>
-                )}
               </DescriptionList>
             </DataListCell>,
           ]}
@@ -134,7 +122,6 @@ export function ImageItem({ image }: ImageItemProps) {
           <Thead>
             <Tr>
               <Th>Tag</Th>
-              {hasRegionedTags && <Th>Image path</Th>}
               <Th style={{ minWidth: "fit-content", maxWidth: "100ch" }}>
                 Architectures
               </Th>
@@ -145,15 +132,30 @@ export function ImageItem({ image }: ImageItemProps) {
             {currentPageTags.map((t) => (
               <Tr key={`${t.repository}:${t.name}`}>
                 <Td>
-                  <code>{t.name}</code>
+                  <code>{t.name}</code>{" "}
+                  {t.regioned && (
+                    <Popover
+                      triggerAction="hover"
+                      aria-label="Legacy path"
+                      headerContent={<div>Legacy "regioned" image</div>}
+                      bodyContent={
+                        <div>
+                          <p>
+                            This older image requires a region-specific registry
+                            path:
+                          </p>
+                          <p>
+                            <code>{image.regionedRepository}</code>
+                          </p>
+                        </div>
+                      }
+                    >
+                      <Icon status="warning">
+                        <ExclamationTriangleIcon />
+                      </Icon>
+                    </Popover>
+                  )}
                 </Td>
-                {hasRegionedTags && (
-                  <Td>
-                    <Label color={t.regioned ? "grey" : "blue"} isCompact>
-                      {t.regioned ? "regioned" : "regionless"}
-                    </Label>
-                  </Td>
-                )}
                 <Td>
                   {t.arch.map((a) => (
                     <>
